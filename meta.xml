@@ -1,0 +1,5 @@
+<meta>
+	<info title="v-flashlight" author="Vortrex" version="1.0" description="Flashlight beams for peds (synced with element data)" />
+
+	<script src="client.js" type="client" language="javascript" />
+</meta>
