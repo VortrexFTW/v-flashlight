@@ -100,7 +100,23 @@ let config = {
 	maxDistance: 100.0, // Peds further than this from the camera don't get a light
 	scanInterval: 250, // How often (ms) to look for peds with a flashlight on, instead of checking every ped every frame
 	yUpGames: [10, 11, 12, 13], // Game IDs that use Y as the up axis (Mafia), the others use Z (GTA)
+	powerScale: 1.0, // Multiplies the power of every size
+
+	// Per game ID, replaces the settings above in that game. Any setting can go in here.
+	gameSettings: {
+		// Mafia 1 (1930s): dimmer, yellower light, like the weak incandescent bulbs of the time
+		10: {
+			colour: 0xFFFFD58A, // ARGB, warm yellow
+			powerScale: 0.75,
+			beamAlpha: 11,
+			spotAlpha: 85,
+		},
+	},
 };
+
+if (typeof config.gameSettings[game.game] == "object") {
+	Object.assign(config, config.gameSettings[game.game]);
+}
 
 // ===========================================================================
 
@@ -270,7 +286,7 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 
 		// New light, or switched to a flashlight of another size
 		if (lightSizes[ped.id] !== size) {
-			light.power = size.power;
+			light.power = size.power * config.powerScale;
 			light.setRange(config.nearRange, size.farRange);
 			light.setCone(size.innerCone, config.outerCone);
 			lightSizes[ped.id] = size;
@@ -395,7 +411,8 @@ if (lightsSupported) {
 // ===========================================================================
 
 // Where another player's camera is looking, as a direction
-addNetworkHandler("v.flashlight.look", function (ped, x, y, z) {
+addNetworkHandler("v.flashlight.look", function (pedId, x, y, z) {
+	let ped = getElementFromId(pedId);
 	if (ped == null || localPlayer == null || ped.id == localPlayer.id) {
 		return;
 	}

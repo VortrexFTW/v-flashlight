@@ -59,7 +59,8 @@ addNetworkHandler("v.flashlight.look", function (client, x, y, z) {
 		}
 
 		if (clients[i].player.position.distance(position) <= config.lookSyncDistance) {
-			triggerNetworkEvent("v.flashlight.look", clients[i], client.player, x, y, z);
+			// The ID and not the element, since reading the event fails if the ped isn't streamed in for them
+			triggerNetworkEvent("v.flashlight.look", clients[i], client.player.id, x, y, z);
 		}
 	}
 });
