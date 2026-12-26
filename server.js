@@ -41,6 +41,8 @@ exportFunction("setPedFlashlight", function (ped, state, size) {
 
 // ===========================================================================
 
+// IMPORTANT: Players can send anything here, so it's only passed on if their flashlight is on and the numbers are real. Without
+// these checks, a modified client could spam everyone nearby or break their beams with invalid values.
 // Where a player's camera is looking (as a direction), passed on to the players near them so their beam points there
 addNetworkHandler("v.flashlight.look", function (client, x, y, z) {
 	if (client.player == null || !client.player.getData(config.dataKey)) {
@@ -58,6 +60,8 @@ addNetworkHandler("v.flashlight.look", function (client, x, y, z) {
 			continue;
 		}
 
+		// IMPORTANT: Only nearby players get the update. Without the distance check, every flashlight sends up to 10 events a second
+		// to everyone on the server.
 		if (clients[i].player.position.distance(position) <= config.lookSyncDistance) {
 			// The ID and not the element, since reading the event fails if the ped isn't streamed in for them
 			triggerNetworkEvent("v.flashlight.look", clients[i], client.player.id, x, y, z);

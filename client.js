@@ -33,6 +33,8 @@ let config = {
 			spotRange: 30.0, // No spot on things further than this. It fades out towards it
 			spotAngle: 11.0, // Degrees from the middle of the beam to the edge of the spot
 			spotMinRadius: 0.15,
+			blindStrength: 0.75, // How white the screen gets when this is pointed right at you, up close (0-1)
+			blindRange: 20.0, // Can't blind anyone further than this. It gets weaker towards it
 		},
 		large: {
 			power: 2.0,
@@ -44,6 +46,8 @@ let config = {
 			spotRange: 45.0,
 			spotAngle: 15.0,
 			spotMinRadius: 0.25,
+			blindStrength: 0.97,
+			blindRange: 35.0,
 		},
 	},
 
@@ -71,6 +75,17 @@ let config = {
 	spotSegments: 24, // Sides of the disc
 	spotOffset: 0.03, // Lifts it off the surface so they don't flicker through each other
 	spotProbeDistance: 0.05, // How far apart the surface is tested to get its angle
+
+	// Blinding. The local player's whole screen goes bright while another ped's flashlight is pointed at their ped, whichever way
+	// their camera is looking. How strong and how far is set per size above (blindStrength and blindRange), and the beam is as
+	// wide as the size's spotAngle. Walls block it, peds and vehicles don't.
+	blindEnabled: true,
+	blindBodyRadius: 0.4, // The beam counts as right on the ped when it passes this close to their neck
+	blindDistanceFalloff: 2.0, // Higher stays strong for longer, then drops off faster near blindRange
+	blindAngleFalloff: 2.0, // Same, from the middle of the beam to its edge
+	blindWhiteness: 0.6, // 0 is the flashlight's own colour, 1 is pure white
+	blindFadeIn: 14.0, // How fast the screen gets bright (higher is faster)
+	blindFadeOut: 2.5, // How fast the player's eyes recover (higher is faster)
 
 	// Where the beam starts. The bone is tried first, then the neck, then the ped position raised by fallbackHeight.
 	boneName: "r_hand",
@@ -114,6 +129,8 @@ let config = {
 	},
 };
 
+// IMPORTANT: Applies the current game's own settings over the defaults. Without this, gameSettings does nothing and Mafia 1 gets the
+// bright white modern beam.
 if (typeof config.gameSettings[game.game] == "object") {
 	Object.assign(config, config.gameSettings[game.game]);
 }
@@ -125,10 +142,15 @@ let lightSizes = {}; // Ped ID -> the config.sizes entry its light was last set 
 let beams = {}; // Ped ID -> { position, direction, colour, size } of the visible beam
 let spots = {}; // Ped ID -> { position, direction, normal, distance, colour, size } of where the beam hits
 let looks = {}; // Ped ID -> { target, current, time } of other players' camera looks
+let blindTarget = 0.0; // How blinded the local player should be this frame (0-1)
+let blindAmount = 0.0; // How blinded they are now. Fades towards blindTarget
+let blindColour = 0xFFFFFF; // RGB of the flashlight that blinds them the most
 let lastSentLook = null;
 let lastSentLookTime = 0;
 let flashlightPeds = []; // Peds that had a flashlight on at the last scan
 let yUp = (config.yUpGames.indexOf(game.game) != -1);
+// IMPORTANT: Only Mafia Connected can create lights. Without this check, the resource fails with errors every frame on GTA
+// Connected.
 let lightsSupported = (typeof game.createLight == "function");
 
 // ===========================================================================
@@ -136,11 +158,14 @@ let lightsSupported = (typeof game.createLight == "function");
 addEventHandler("OnProcess", function (event, deltaTime) {
 	beams = {};
 	spots = {};
+	blindTarget = 0.0;
 	if (!config.enabled || !lightsSupported || localPlayer == null) {
 		return;
 	}
 
 	// Nothing to light and no lights left to remove
+	// IMPORTANT: Skips all the work when nobody nearby has a flashlight on. Without this, players pay for the calculations below
+	// every frame for nothing.
 	if (flashlightPeds.length == 0) {
 		let hasLights = false;
 		for (let pedId in lights) {
@@ -163,6 +188,7 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 	}
 
 	let peds = flashlightPeds;
+	let strongestBlind = 0.0;
 
 	let seenPedIds = {};
 	peds.forEach(ped => {
@@ -189,7 +215,9 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 
 		if (position == null) {
 			let pedPosition = ped.position;
-			position = (yUp) ? new Vec3(pedPosition.x, pedPosition.y + config.fallbackHeight, pedPosition.z) : new Vec3(pedPosition.x, pedPosition.y, pedPosition.z + config.fallbackHeight);
+			position = (yUp)
+				? new Vec3(pedPosition.x, pedPosition.y + config.fallbackHeight, pedPosition.z)
+				: new Vec3(pedPosition.x, pedPosition.y, pedPosition.z + config.fallbackHeight);
 		}
 
 		if (position.distance(cameraPosition) > config.maxDistance) {
@@ -213,8 +241,11 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 
 			// Tell the other players
 			let now = Date.now();
+			// IMPORTANT: Limits how often the direction is sent. Without this, it'd go to the server every frame, for every player with
+			// a flashlight.
 			if (direction != null && now - lastSentLookTime >= config.lookSendInterval) {
-				let turned = (lastSentLook == null) || ((lastSentLook.x * direction.x) + (lastSentLook.y * direction.y) + (lastSentLook.z * direction.z) < Math.cos(config.lookSendAngle * (Math.PI / 180.0)));
+				let turned = (lastSentLook == null)
+					|| ((lastSentLook.x * direction.x) + (lastSentLook.y * direction.y) + (lastSentLook.z * direction.z) < Math.cos(config.lookSendAngle * (Math.PI / 180.0)));
 				if (turned || now - lastSentLookTime >= config.lookResendInterval) {
 					triggerNetworkEvent("v.flashlight.look", direction.x, direction.y, direction.z);
 					lastSentLook = direction;
@@ -269,7 +300,12 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 			}
 		}
 
-		position = new Vec3(position.x + (direction.x * config.forwardOffset), position.y + (direction.y * config.forwardOffset), position.z + (direction.z * config.forwardOffset));
+		position = new Vec3(
+			// IMPORTANT: Moves the light out of the hand. Without this, the ped holding it is lit up and blocks the beam.
+			position.x + (direction.x * config.forwardOffset),
+			position.y + (direction.y * config.forwardOffset),
+			position.z + (direction.z * config.forwardOffset)
+		);
 
 		let light = lights[ped.id];
 		if (light == null) {
@@ -318,7 +354,11 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 					let y = position.y + ((i == 2) ? by * config.spotProbeDistance : 0.0);
 					let z = position.z + ((i == 1) ? az * config.spotProbeDistance : ((i == 2) ? bz * config.spotProbeDistance : 0.0));
 					let from = new Vec3(x, y, z);
-					let hit = game.camera.getCollisionPosition(from, new Vec3(x + (direction.x * size.spotRange), y + (direction.y * size.spotRange), z + (direction.z * size.spotRange)), 0.0);
+					let hit = game.camera.getCollisionPosition(
+						from,
+						new Vec3(x + (direction.x * size.spotRange), y + (direction.y * size.spotRange), z + (direction.z * size.spotRange)),
+						0.0
+					);
 					let distance = from.distance(hit);
 					if (distance >= size.spotRange - 0.01) {
 						break; // Nothing there
@@ -330,7 +370,11 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 					// Straight at the beam, unless the hits next to it are on the same surface
 					let normal = new Vec3(-direction.x, -direction.y, -direction.z);
 					let maxStep = config.spotProbeDistance * config.spotMaxStretch * 4.0;
-					if (hits.length == 3 && Math.abs(hits[1].distance - hits[0].distance) <= maxStep && Math.abs(hits[2].distance - hits[0].distance) <= maxStep) {
+					if (
+						hits.length == 3
+						&& Math.abs(hits[1].distance - hits[0].distance) <= maxStep
+						&& Math.abs(hits[2].distance - hits[0].distance) <= maxStep
+					) {
 						let ux = hits[1].position.x - hits[0].position.x;
 						let uy = hits[1].position.y - hits[0].position.y;
 						let uz = hits[1].position.z - hits[0].position.z;
@@ -349,16 +393,37 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 							normal = new Vec3(nx / length, ny / length, nz / length);
 						}
 					}
-					spots[ped.id] = { position: hits[0].position, direction: direction, normal: normal, distance: hits[0].distance, colour: (typeof value == "number" && value !== 1) ? value : config.colour, size: size };
+					spots[ped.id] = {
+						position: hits[0].position,
+						direction: direction,
+						normal: normal,
+						distance: hits[0].distance,
+						colour: (typeof value == "number" && value !== 1) ? value : config.colour,
+						size: size,
+					};
 				}
 			} catch (error) {
 				// No collision test yet
 			}
 		}
 
+		if (config.blindEnabled && ped.id != localPlayer.id) {
+			let blind = getBlindStrength(position, direction, size);
+			if (blind > 0.0) {
+				// Several flashlights add up, but never to more than 1
+				blindTarget = 1.0 - ((1.0 - blindTarget) * (1.0 - blind));
+				if (blind > strongestBlind) {
+					strongestBlind = blind;
+					blindColour = ((typeof value == "number" && value !== 1) ? value : config.colour) & 0xFFFFFF;
+				}
+			}
+		}
+
 		seenPedIds[ped.id] = true;
 	});
 
+	// IMPORTANT: Destroys lights that aren't needed anymore. Without this, beams stay floating in the world after the flashlight is
+	// off, and pile up until the game runs badly.
 	// Peds that turned theirs off, went too far away or are gone
 	for (let pedId in lights) {
 		if (typeof seenPedIds[pedId] == "undefined") {
@@ -369,6 +434,85 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 		}
 	}
 });
+
+// ===========================================================================
+
+// How much a beam blinds the local player (0-1). Uses where their ped is and not their camera, so looking away doesn't help
+function getBlindStrength(position, direction, size) {
+	let target = null;
+	try {
+		target = localPlayer.neckPosition;
+	} catch (error) {
+		// Not spawned yet
+	}
+
+	if (target == null) {
+		let pedPosition = localPlayer.position;
+		target = (yUp)
+			? new Vec3(pedPosition.x, pedPosition.y + config.fallbackHeight, pedPosition.z)
+			: new Vec3(pedPosition.x, pedPosition.y, pedPosition.z + config.fallbackHeight);
+	}
+
+	let distance = position.distance(target);
+	if (distance >= size.blindRange) {
+		return 0.0;
+	}
+
+	// How far along the beam the ped is, and how far away from the middle of it
+	let along = ((target.x - position.x) * direction.x) + ((target.y - position.y) * direction.y) + ((target.z - position.z) * direction.z);
+	if (along <= 0.0) {
+		return 0.0; // Behind the flashlight
+	}
+	let away = Math.max(0.0, Math.sqrt(Math.max(0.0, (distance * distance) - (along * along))) - config.blindBodyRadius);
+	let edge = along * Math.tan(size.spotAngle * (Math.PI / 180.0));
+	if (away >= edge) {
+		return 0.0;
+	}
+
+	// IMPORTANT: The last argument leaves peds and vehicles out of the check. Without it, the local player's own ped blocks the beam
+	// and nobody is ever blinded.
+	try {
+		if (!game.isLineOfSightClear(position, target, false)) {
+			return 0.0;
+		}
+	} catch (error) {
+		return 0.0; // No collision test yet
+	}
+
+	return size.blindStrength
+		* (1.0 - Math.pow(distance / size.blindRange, config.blindDistanceFalloff))
+		* (1.0 - Math.pow(away / edge, config.blindAngleFalloff));
+}
+
+// ===========================================================================
+
+if (lightsSupported) {
+	// Has to stay below the OnProcess handler that sets blindTarget. Separate from it, so the fade out still runs when that one stops early
+	addEventHandler("OnProcess", function (event, deltaTime) {
+		let speed = (blindTarget > blindAmount) ? config.blindFadeIn : config.blindFadeOut;
+		blindAmount += (blindTarget - blindAmount) * Math.min(1.0, speed * deltaTime);
+		if (blindTarget == 0.0 && blindAmount < 0.004) {
+			blindAmount = 0.0; // Less than one step of alpha
+		}
+	});
+
+	// MafiaC never triggers OnDrawHUD, so this can't be drawn under the HUD
+	addEventHandler("OnDrawnHUD", function (event) {
+		if (blindAmount <= 0.0) {
+			return;
+		}
+
+		let red = (blindColour >> 16) & 0xFF;
+		let green = (blindColour >> 8) & 0xFF;
+		let blue = blindColour & 0xFF;
+		red = Math.round(red + ((255 - red) * config.blindWhiteness));
+		green = Math.round(green + ((255 - green) * config.blindWhiteness));
+		blue = Math.round(blue + ((255 - blue) * config.blindWhiteness));
+		let alpha = Math.round(Math.min(1.0, blindAmount) * 255);
+		let colour = ((alpha << 24) | (red << 16) | (green << 8) | blue) >>> 0;
+		graphics.drawRectangle(null, [0, 0], [game.width, game.height], colour, colour, colour, colour);
+	});
+}
 
 // ===========================================================================
 
@@ -401,6 +545,7 @@ if (lightsSupported) {
 		flashlightPeds = found;
 	}, config.scanInterval);
 
+	// IMPORTANT: Without this, the frame handler above can use a ped that no longer exists until the next scan, which causes errors.
 	addEventHandler("OnElementDestroy", function (event, element) {
 		if (flashlightPeds.indexOf(element) != -1) {
 			flashlightPeds = flashlightPeds.filter(ped => ped != element);
@@ -428,6 +573,7 @@ addNetworkHandler("v.flashlight.look", function (pedId, x, y, z) {
 
 // ===========================================================================
 
+// IMPORTANT: 3D drawing only works inside OnRenderEffects. Moving this to another event makes the beams and spots disappear.
 // Only MafiaC has OnRenderEffects, same as the lights
 if (lightsSupported) {
 	addEventHandler("OnRenderEffects", function (event) {
@@ -539,6 +685,7 @@ if (lightsSupported) {
 
 // ===========================================================================
 
+// IMPORTANT: The lights belong to the game, not the script. Without this, they stay in the world after the resource stops.
 bindEventHandler("OnResourceStop", thisResource, function (event, resource) {
 	for (let pedId in lights) {
 		destroyElement(lights[pedId]);
@@ -553,6 +700,8 @@ exportFunction("setEnabled", function (state) {
 	if (!config.enabled) {
 		beams = {};
 		spots = {};
+		blindTarget = 0.0;
+		blindAmount = 0.0;
 		for (let pedId in lights) {
 			destroyElement(lights[pedId]);
 		}
