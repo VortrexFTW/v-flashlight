@@ -18,3 +18,4 @@ Flashlight beams for peds (toggled with exports).
 3. Add new tuning constants to the config globals at the top of the script.
 4. If adding a new script file, register it in `meta.xml` with the right `type` (`server`/`client`).
 5. Keep changes compatible with SpiderMonkey 60 and verify with `node --check <file>`.
+- `INDEX.md` auto-refresh on git commit via `.githooks/pre-commit` and `tools/update-ai-index.py`.
