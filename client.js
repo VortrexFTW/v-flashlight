@@ -1,3 +1,8 @@
+/**
+ * @file client.js — Flashlight beams for peds, turned on and off with the server exports (see server.js).
+ * @side client
+ */
+
 "use strict";
 
 // ===========================================================================

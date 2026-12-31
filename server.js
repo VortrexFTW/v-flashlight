@@ -1,3 +1,8 @@
+/**
+ * @file server.js — Server half of v-flashlight. Turns ped flashlights on and off for everybody with exports.
+ * @side server
+ */
+
 "use strict";
 
 // ===========================================================================
