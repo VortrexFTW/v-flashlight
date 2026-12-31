@@ -22,6 +22,8 @@
 ### Exports (client)
 * `setEnabled(state)` = turn all flashlights on or off for this client
 * `isEnabled()` = whether flashlights are enabled for this client
+* `setDebugEnabled(state)` = turn logging of the camera look sync on or off
+* `getBeams()` = where the lights shine right now, as an array of `{ position, direction, colour, brightness, range, angle }` (empty if `beamEnabled` is off, or further than `beamMaxDistance`)
 
 ### Config
 *Configuration is in the `config` object at the top of `client.js`.*
@@ -47,5 +49,7 @@
 * forwardOffset = (Number) moves the beam start forward so it doesn't light up the ped itself
 * followCamera = (Bool) whether players' beams follow their camera. If false, nothing extra is sent over the network
 * lookDistance, lookSendInterval, lookSendAngle, lookResendInterval, lookTimeout, lookSmoothing = (Number) how the camera look is aimed, sent and smoothed
+* debugEnabled = (Bool) whether to write to the client's log what this client sends and receives, and what each beam's direction comes from (`synced look` is working, `fallback` means no direction came in)
+* debugLogInterval = (Number) how often to write it, in milliseconds
 * useAimPose = (Bool) whether the beam follows the ped's aim. If false (or not aiming), it uses the ped's heading tilted by `headingPitch` degrees
 * maxDistance = (Number) peds further than this from the camera don't get a light

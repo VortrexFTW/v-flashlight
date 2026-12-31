@@ -112,6 +112,11 @@ let config = {
 	poseMaxAngle: 60.0,
 	headingPitch: -10.0,
 
+	// Writes the camera look sync to the client's log, for finding out why a beam points the wrong way (also the setDebugEnabled export).
+	// Shows what this client sends, what it gets from other players, and what each beam's direction comes from.
+	debugEnabled: true,
+	debugLogInterval: 100, // How often (ms). Nothing is written while no flashlight is on nearby
+
 	maxDistance: 100.0, // Peds further than this from the camera don't get a light
 	scanInterval: 250, // How often (ms) to look for peds with a flashlight on, instead of checking every ped every frame
 	yUpGames: [10, 11, 12, 13], // Game IDs that use Y as the up axis (Mafia), the others use Z (GTA)
@@ -147,6 +152,10 @@ let blindAmount = 0.0; // How blinded they are now. Fades towards blindTarget
 let blindColour = 0xFFFFFF; // RGB of the flashlight that blinds them the most
 let lastSentLook = null;
 let lastSentLookTime = 0;
+let sentLookCount = 0; // For the debug log, same for the ones below
+let sendLookStatus = "flashlight off"; // Why the local player's look is or isn't being sent
+let receivedLooks = {}; // Ped ID -> { count, time, y, status } of the looks that came in, only kept while debugEnabled is on
+let beamSources = {}; // Ped ID -> { source, y } of what each beam's direction came from this frame
 let flashlightPeds = []; // Peds that had a flashlight on at the last scan
 let yUp = (config.yUpGames.indexOf(game.game) != -1);
 // IMPORTANT: Only Mafia Connected can create lights. Without this check, the resource fails with errors every frame on GTA
@@ -158,6 +167,7 @@ let lightsSupported = (typeof game.createLight == "function");
 addEventHandler("OnProcess", function (event, deltaTime) {
 	beams = {};
 	spots = {};
+	beamSources = {};
 	blindTarget = 0.0;
 	if (!config.enabled || !lightsSupported || localPlayer == null) {
 		return;
@@ -178,15 +188,7 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 		}
 	}
 
-	let cameraPosition = localPlayer.position;
-	try {
-		if (typeof game.camera != "undefined") {
-			cameraPosition = game.camera.framePosition;
-		}
-	} catch (error) {
-		// No camera yet
-	}
-
+	let cameraPosition = getCameraPosition();
 	let peds = flashlightPeds;
 	let strongestBlind = 0.0;
 
@@ -199,58 +201,18 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 
 		let size = config.sizes[ped.getData(config.sizeKey)] || config.sizes[config.defaultSize];
 
-		let position = null;
-		try {
-			position = ped.getBonePosition(config.boneName);
-		} catch (error) {
-			// Not every game/ped has the bone
-		}
-
-		if (position == null) {
-			try {
-				position = ped.neckPosition;
-			} catch (error) {
-			}
-		}
-
-		if (position == null) {
-			let pedPosition = ped.position;
-			position = (yUp)
-				? new Vec3(pedPosition.x, pedPosition.y + config.fallbackHeight, pedPosition.z)
-				: new Vec3(pedPosition.x, pedPosition.y, pedPosition.z + config.fallbackHeight);
-		}
+		let position = getFlashlightPosition(ped);
 
 		if (position.distance(cameraPosition) > config.maxDistance) {
 			return;
 		}
 
 		let direction = null;
+		let source = "heading (fallback)";
 		if (config.followCamera && ped.id == localPlayer.id) {
-			try {
-				let cameraDirection = game.camera.direction;
-				let x = cameraPosition.x + (cameraDirection.x * config.lookDistance) - position.x;
-				let y = cameraPosition.y + (cameraDirection.y * config.lookDistance) - position.y;
-				let z = cameraPosition.z + (cameraDirection.z * config.lookDistance) - position.z;
-				let length = Math.sqrt((x * x) + (y * y) + (z * z));
-				if (length > 0.0001) {
-					direction = new Vec3(x / length, y / length, z / length);
-				}
-			} catch (error) {
-				// No camera yet, or the game doesn't have its direction
-			}
-
-			// Tell the other players
-			let now = Date.now();
-			// IMPORTANT: Limits how often the direction is sent. Without this, it'd go to the server every frame, for every player with
-			// a flashlight.
-			if (direction != null && now - lastSentLookTime >= config.lookSendInterval) {
-				let turned = (lastSentLook == null)
-					|| ((lastSentLook.x * direction.x) + (lastSentLook.y * direction.y) + (lastSentLook.z * direction.z) < Math.cos(config.lookSendAngle * (Math.PI / 180.0)));
-				if (turned || now - lastSentLookTime >= config.lookResendInterval) {
-					triggerNetworkEvent("v.flashlight.look", direction.x, direction.y, direction.z);
-					lastSentLook = direction;
-					lastSentLookTime = now;
-				}
+			direction = getLocalLook(position, cameraPosition);
+			if (direction != null) {
+				source = "own camera";
 			}
 		} else if (looks[ped.id] != null) {
 			let look = looks[ped.id];
@@ -264,6 +226,7 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 				let length = Math.sqrt((x * x) + (y * y) + (z * z));
 				look.current = (length > 0.0001) ? new Vec3(x / length, y / length, z / length) : look.target;
 				direction = look.current;
+				source = "synced look";
 			}
 		}
 
@@ -281,6 +244,7 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 					let flatLength = (yUp) ? Math.sqrt((x * x) + (z * z)) : Math.sqrt((x * x) + (y * y));
 					if (length > config.poseMinDistance && facing >= flatLength * Math.cos(config.poseMaxAngle * (Math.PI / 180.0))) {
 						direction = new Vec3(x / length, y / length, z / length);
+						source = "aim pose (fallback)";
 					}
 				}
 			} catch (error) {
@@ -298,6 +262,10 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 				// GTA: forward is (-sin, cos) of the heading
 				direction = new Vec3(-Math.sin(heading) * Math.cos(pitch), Math.cos(heading) * Math.cos(pitch), Math.sin(pitch));
 			}
+		}
+
+		if (config.debugEnabled) {
+			beamSources[ped.id] = { source: source, y: direction.y };
 		}
 
 		position = new Vec3(
@@ -437,6 +405,108 @@ addEventHandler("OnProcess", function (event, deltaTime) {
 
 // ===========================================================================
 
+// Where the game camera is, or the local player if there's no camera
+function getCameraPosition() {
+	try {
+		if (typeof game.camera != "undefined") {
+			return game.camera.framePosition;
+		}
+	} catch (error) {
+		// No camera yet
+	}
+	return localPlayer.position;
+}
+
+// ===========================================================================
+
+// Where a ped's beam starts, before forwardOffset
+function getFlashlightPosition(ped) {
+	let position = null;
+	try {
+		position = ped.getBonePosition(config.boneName);
+	} catch (error) {
+		// Not every game/ped has the bone
+	}
+
+	if (position == null) {
+		try {
+			position = ped.neckPosition;
+		} catch (error) {
+		}
+	}
+
+	if (position == null) {
+		let pedPosition = ped.position;
+		position = (yUp)
+			? new Vec3(pedPosition.x, pedPosition.y + config.fallbackHeight, pedPosition.z)
+			: new Vec3(pedPosition.x, pedPosition.y, pedPosition.z + config.fallbackHeight);
+	}
+	return position;
+}
+
+// ===========================================================================
+
+// Direction from a position to what's lookDistance in front of the camera, or null if the game can't tell
+function getLocalLook(position, cameraPosition) {
+	try {
+		let cameraDirection = game.camera.direction;
+		let x = cameraPosition.x + (cameraDirection.x * config.lookDistance) - position.x;
+		let y = cameraPosition.y + (cameraDirection.y * config.lookDistance) - position.y;
+		let z = cameraPosition.z + (cameraDirection.z * config.lookDistance) - position.z;
+		let length = Math.sqrt((x * x) + (y * y) + (z * z));
+		if (length > 0.0001) {
+			return new Vec3(x / length, y / length, z / length);
+		}
+	} catch (error) {
+		// No camera yet, or the game doesn't have its direction
+	}
+	return null;
+}
+
+// ===========================================================================
+
+// Tells the other players where the local player's flashlight points.
+// IMPORTANT: Separate from the beams above, and doesn't check config.enabled or lightsSupported. Without this, a player who has
+// flashlights hidden (or can't draw them) never sends their direction, and everybody else sees their beam stuck at one height.
+addEventHandler("OnProcess", function (event, deltaTime) {
+	if (!config.followCamera || localPlayer == null || !localPlayer.getData(config.dataKey)) {
+		sendLookStatus = (config.followCamera) ? "flashlight off" : "followCamera is off";
+		lastSentLook = null;
+		return;
+	}
+
+	// IMPORTANT: Limits how often the direction is sent. Without this, it'd go to the server every frame, for every player with
+	// a flashlight.
+	let now = Date.now();
+	if (now - lastSentLookTime < config.lookSendInterval) {
+		return;
+	}
+
+	let direction = null;
+	try {
+		direction = getLocalLook(getFlashlightPosition(localPlayer), getCameraPosition());
+	} catch (error) {
+		// Not spawned yet
+	}
+
+	if (direction == null) {
+		sendLookStatus = "NOT SENDING, no camera direction";
+		return;
+	}
+
+	sendLookStatus = "sending";
+	let turned = (lastSentLook == null)
+		|| ((lastSentLook.x * direction.x) + (lastSentLook.y * direction.y) + (lastSentLook.z * direction.z) < Math.cos(config.lookSendAngle * (Math.PI / 180.0)));
+	if (turned || now - lastSentLookTime >= config.lookResendInterval) {
+		triggerNetworkEvent("v.flashlight.look", direction.x, direction.y, direction.z);
+		lastSentLook = direction;
+		lastSentLookTime = now;
+		sentLookCount++;
+	}
+});
+
+// ===========================================================================
+
 // How much a beam blinds the local player (0-1). Uses where their ped is and not their camera, so looking away doesn't help
 function getBlindStrength(position, direction, size) {
 	let target = null;
@@ -558,6 +628,15 @@ if (lightsSupported) {
 // Where another player's camera is looking, as a direction
 addNetworkHandler("v.flashlight.look", function (pedId, x, y, z) {
 	let ped = getElementFromId(pedId);
+	if (config.debugEnabled) {
+		receivedLooks[pedId] = {
+			count: ((receivedLooks[pedId] != null) ? receivedLooks[pedId].count : 0) + 1,
+			time: Date.now(),
+			y: y,
+			status: (ped == null) ? "IGNORED, ped doesn't exist here" : "ok",
+		};
+	}
+
 	if (ped == null || localPlayer == null || ped.id == localPlayer.id) {
 		return;
 	}
@@ -685,6 +764,70 @@ if (lightsSupported) {
 
 // ===========================================================================
 
+// How far up (or down, when negative) a direction points, from its up axis. Only Mafia has a camera look, so that's always y
+function formatPitch(y) {
+	return (Math.asin(Math.max(-1.0, Math.min(1.0, y))) * (180.0 / Math.PI)).toFixed(1) + " deg";
+}
+
+// ===========================================================================
+
+function getDebugText() {
+	let now = Date.now();
+	let lines = [
+		`beams ${(config.enabled) ? "on" : "OFF"}, lights ${(lightsSupported) ? "supported" : "NOT SUPPORTED"}`,
+		`own look: ${sendLookStatus}, sent ${sentLookCount}`
+			+ ((lastSentLook != null) ? `, last ${now - lastSentLookTime} ms ago, pitch ${formatPitch(lastSentLook.y)}` : ""),
+	];
+
+	let pedIds = Object.keys(beamSources);
+	Object.keys(receivedLooks).forEach(pedId => {
+		if (pedIds.indexOf(pedId) == -1) {
+			pedIds.push(pedId);
+		}
+	});
+
+	pedIds.forEach(pedId => {
+		let own = (localPlayer != null && Number(pedId) == localPlayer.id);
+		let beam = beamSources[pedId];
+		let received = receivedLooks[pedId];
+		let line = `ped ${pedId}${(own) ? " (you)" : ""}: `;
+		line += (beam != null) ? `beam from ${beam.source}, pitch ${formatPitch(beam.y)}` : "no beam";
+		if (!own) {
+			line += (received != null)
+				? ` | received ${received.count}, last ${now - received.time} ms ago, pitch ${formatPitch(received.y)}, ${received.status}`
+				: " | NOTHING RECEIVED";
+		}
+		lines.push(line);
+	});
+	return lines.join("\n");
+}
+
+// ===========================================================================
+
+setInterval(function () {
+	if (!config.debugEnabled || localPlayer == null) {
+		return;
+	}
+
+	// Players who turned theirs off or left
+	for (let pedId in receivedLooks) {
+		let ped = getElementFromId(Number(pedId));
+		if (ped != null && !ped.getData(config.dataKey)) {
+			delete receivedLooks[pedId];
+		} else if (ped == null && Date.now() - receivedLooks[pedId].time > config.lookTimeout) {
+			delete receivedLooks[pedId];
+		}
+	}
+
+	if (!localPlayer.getData(config.dataKey) && Object.keys(beamSources).length == 0 && Object.keys(receivedLooks).length == 0) {
+		return;
+	}
+
+	getDebugText().split("\n").forEach(line => console.log(`[${thisResource.name}] ${line}`));
+}, config.debugLogInterval);
+
+// ===========================================================================
+
 // IMPORTANT: The lights belong to the game, not the script. Without this, they stay in the world after the resource stops.
 bindEventHandler("OnResourceStop", thisResource, function (event, resource) {
 	for (let pedId in lights) {
@@ -713,6 +856,31 @@ exportFunction("setEnabled", function (state) {
 
 exportFunction("isEnabled", function () {
 	return config.enabled;
+});
+
+// ===========================================================================
+
+// Turns the look sync log on or off (see debugEnabled in the config)
+exportFunction("setDebugEnabled", function (state) {
+	config.debugEnabled = !!state;
+	receivedLooks = {};
+	beamSources = {};
+});
+
+// ===========================================================================
+
+// Where this resource's lights shine right now, for scripts that draw things the game's lights don't reach. Each is
+// { position, direction, colour, brightness, range, angle }: colour is ARGB, brightness is 0.0 to 1.0, and angle is in degrees from the
+// middle of the beam to its edge
+exportFunction("getBeams", function () {
+	return Object.keys(beams).map(pedId => ({
+		position: beams[pedId].position,
+		direction: beams[pedId].direction,
+		colour: beams[pedId].colour,
+		brightness: 1.0,
+		range: beams[pedId].size.spotRange,
+		angle: beams[pedId].size.spotAngle,
+	}));
 });
 
 // ===========================================================================
